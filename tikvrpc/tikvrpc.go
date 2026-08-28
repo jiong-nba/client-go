@@ -297,6 +297,10 @@ type Request struct {
 	// sequential scan request. Such requests must bypass batch commands because
 	// the response storage is not safe for concurrent use.
 	ReusableScanResponse *ReusableScanResponse
+	// ReuseScanTransportBuffers selects a dedicated unary connection whose gRPC
+	// transport buffers are retained in a bounded pool. It is honored only for
+	// scan requests that also provide ReusableScanResponse.
+	ReuseScanTransportBuffers bool
 	// rev represents the revision of the request, it's increased when `Req.Context` gets patched.
 	rev uint32
 }

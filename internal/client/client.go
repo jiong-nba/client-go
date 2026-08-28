@@ -79,6 +79,9 @@ const (
 	ReadTimeoutShort  = 30 * time.Second // For requests that read/write several key-values.
 	ReadTimeoutMedium = 60 * time.Second // For requests that may need scan region.
 
+	reusableScanConnPoolMaxEntries  = 64
+	reusableScanConnPoolIdleTimeout = 10 * time.Minute
+
 	// MaxWriteExecutionTime is the MaxExecutionDurationMs field for write requests.
 	// Because the last deadline check is before proposing, let us give it 10 more seconds
 	// after proposing.
@@ -189,9 +192,12 @@ func WithCodec(codec apicodec.Codec) Opt {
 type RPCClient struct {
 	sync.RWMutex
 
-	connPools map[string]*connPool
-	vers      map[string]uint64
-	option    *option
+	connPools              map[string]*connPool
+	vers                   map[string]uint64
+	reusableScanConnPools  map[string]*reusableScanConnPoolEntry
+	reusableScanVersion    uint64
+	reusableScanBufferPool *boundedBufferPool
+	option                 *option
 
 	idleNotify uint32
 
@@ -204,13 +210,25 @@ type RPCClient struct {
 	eventListener *atomic.Pointer[ClientEventListener]
 }
 
+type reusableScanConnPoolEntry struct {
+	pool     *connPool
+	active   int
+	lastUsed time.Time
+	closing  bool
+}
+
 var _ Client = &RPCClient{}
 
 // NewRPCClient creates a client that manages connections and rpc calls with tikv-servers.
 func NewRPCClient(opts ...Opt) *RPCClient {
 	cli := &RPCClient{
-		connPools: make(map[string]*connPool),
-		vers:      make(map[string]uint64),
+		connPools:             make(map[string]*connPool),
+		vers:                  make(map[string]uint64),
+		reusableScanConnPools: make(map[string]*reusableScanConnPoolEntry),
+		reusableScanBufferPool: newBoundedBufferPool(
+			reusableScanBufferPoolMaxRetainedBytes,
+			reusableScanBufferPoolCapacities[:]...,
+		),
 		option: &option{
 			dialTimeout: dialTimeout,
 		},
@@ -270,6 +288,8 @@ func (c *RPCClient) createConnPool(addr string, enableBatch bool, opts ...func(c
 			c.option.dialTimeout,
 			c.connMonitor,
 			c.eventListener,
+			addr,
+			nil,
 			c.option.gRPCDialOptions)
 
 		if err != nil {
@@ -279,6 +299,127 @@ func (c *RPCClient) createConnPool(addr string, enableBatch bool, opts ...func(c
 		c.vers[addr] = ver
 	}
 	return pool, nil
+}
+
+func (c *RPCClient) acquireReusableScanConnPool(addr string) (*connPool, func(), error) {
+	now := time.Now()
+	c.Lock()
+	if c.isClosed {
+		c.Unlock()
+		return nil, nil, errors.Errorf("rpcClient is closed")
+	}
+	if entry, ok := c.reusableScanConnPools[addr]; ok {
+		entry.active++
+		entry.lastUsed = now
+		pool := entry.pool
+		c.Unlock()
+		return pool, func() { c.releaseReusableScanConnPool(entry) }, nil
+	}
+
+	poolsToClose := c.evictReusableScanConnPoolsLocked(now)
+	if len(c.reusableScanConnPools) >= reusableScanConnPoolMaxEntries {
+		c.Unlock()
+		closeReusableScanConnPools(poolsToClose)
+		return nil, nil, nil
+	}
+
+	c.reusableScanVersion++
+	ver := c.reusableScanVersion
+	pool, err := newConnPool(
+		1,
+		addr,
+		ver,
+		c.option.security,
+		&c.idleNotify,
+		false,
+		c.option.dialTimeout,
+		c.connMonitor,
+		c.eventListener,
+		fmt.Sprintf("%s-reusable-scan-v%d", addr, ver),
+		c.reusableScanBufferPool,
+		c.option.gRPCDialOptions,
+	)
+	if err != nil {
+		c.Unlock()
+		closeReusableScanConnPools(poolsToClose)
+		return nil, nil, err
+	}
+	entry := &reusableScanConnPoolEntry{
+		pool:     pool,
+		active:   1,
+		lastUsed: now,
+	}
+	c.reusableScanConnPools[addr] = entry
+	c.Unlock()
+	closeReusableScanConnPools(poolsToClose)
+	return pool, func() { c.releaseReusableScanConnPool(entry) }, nil
+}
+
+func (c *RPCClient) releaseReusableScanConnPool(entry *reusableScanConnPoolEntry) {
+	var poolToClose *connPool
+	c.Lock()
+	if entry.active > 0 {
+		entry.active--
+	}
+	entry.lastUsed = time.Now()
+	if entry.closing && entry.active == 0 {
+		poolToClose = entry.pool
+		entry.closing = false
+	}
+	c.Unlock()
+	if poolToClose != nil {
+		poolToClose.Close()
+	}
+}
+
+func (c *RPCClient) evictReusableScanConnPoolsLocked(now time.Time) []*connPool {
+	var poolsToClose []*connPool
+	for addr, entry := range c.reusableScanConnPools {
+		if entry.active == 0 && now.Sub(entry.lastUsed) >= reusableScanConnPoolIdleTimeout {
+			delete(c.reusableScanConnPools, addr)
+			poolsToClose = append(poolsToClose, entry.pool)
+		}
+	}
+	for len(c.reusableScanConnPools) >= reusableScanConnPoolMaxEntries {
+		var oldestAddr string
+		var oldestEntry *reusableScanConnPoolEntry
+		for addr, entry := range c.reusableScanConnPools {
+			if entry.active != 0 || oldestEntry != nil && !entry.lastUsed.Before(oldestEntry.lastUsed) {
+				continue
+			}
+			oldestAddr = addr
+			oldestEntry = entry
+		}
+		if oldestEntry == nil {
+			break
+		}
+		delete(c.reusableScanConnPools, oldestAddr)
+		poolsToClose = append(poolsToClose, oldestEntry.pool)
+	}
+	return poolsToClose
+}
+
+func closeReusableScanConnPools(pools []*connPool) {
+	for _, pool := range pools {
+		pool.Close()
+	}
+}
+
+func (c *RPCClient) closeReusableScanConnPool(addr string, pool *connPool) {
+	var poolToClose *connPool
+	c.Lock()
+	if entry, ok := c.reusableScanConnPools[addr]; ok && entry.pool == pool {
+		delete(c.reusableScanConnPools, addr)
+		entry.closing = true
+		if entry.active == 0 {
+			poolToClose = entry.pool
+			entry.closing = false
+		}
+	}
+	c.Unlock()
+	if poolToClose != nil {
+		poolToClose.Close()
+	}
 }
 
 func (c *RPCClient) getConnPoolForRequest(addr string, req *tikvrpc.Request) (*connPool, bool, error) {
@@ -294,6 +435,9 @@ func (c *RPCClient) closeConns() {
 		// close all connections
 		for _, pool := range c.connPools {
 			pool.Close()
+		}
+		for _, entry := range c.reusableScanConnPools {
+			entry.pool.Close()
 		}
 	}
 	c.Unlock()
@@ -336,9 +480,29 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 
 	// TiDB will not send batch commands to TiFlash, to resolve the conflict with Batch Cop Request.
 	// tiflash/tiflash_mpp/tidb don't use BatchCommand.
-	connPool, enableBatch, err := c.getConnPoolForRequest(addr, req)
-	if err != nil {
-		return nil, err
+	useReusableScanConn := req.Type == tikvrpc.CmdScan && req.ReusableScanResponse != nil && req.ReuseScanTransportBuffers
+	var (
+		connPool    *connPool
+		enableBatch bool
+		releaseConn func()
+	)
+	if useReusableScanConn {
+		connPool, releaseConn, err = c.acquireReusableScanConnPool(addr)
+		if err != nil {
+			return nil, err
+		}
+		if connPool == nil {
+			useReusableScanConn = false
+		}
+	}
+	if connPool == nil {
+		connPool, enableBatch, err = c.getConnPoolForRequest(addr, req)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if releaseConn != nil {
+		defer releaseConn()
 	}
 
 	wrapErrConn := func(resp *tikvrpc.Response, err error) (*tikvrpc.Response, error) {
@@ -409,7 +573,12 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	ctx1, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if req.ReusableScanResponse != nil {
-		return wrapErrConn(tikvrpc.CallReusableScanRPC(ctx1, clientConn, req))
+		resp, err := tikvrpc.CallReusableScanRPC(ctx1, clientConn, req)
+		if err != nil && useReusableScanConn {
+			c.closeReusableScanConnPool(addr, connPool)
+			return resp, err
+		}
+		return wrapErrConn(resp, err)
 	}
 	return wrapErrConn(tikvrpc.CallRPC(ctx1, client, req))
 }
@@ -572,19 +741,26 @@ func (c *RPCClient) CloseAddrVer(addr string, ver uint64) error {
 		c.Unlock()
 		return nil
 	}
+	var poolsToClose []*connPool
 	pool, ok := c.connPools[addr]
 	if ok {
 		if pool.ver <= ver {
 			delete(c.connPools, addr)
 			logutil.BgLogger().Debug("close connection", zap.String("target", addr), zap.Uint64("ver", ver), zap.Uint64("pool.ver", pool.ver))
+			poolsToClose = append(poolsToClose, pool)
 		} else {
 			logutil.BgLogger().Debug("ignore close connection", zap.String("target", addr), zap.Uint64("ver", ver), zap.Uint64("pool.ver", pool.ver))
-			pool = nil
+		}
+	}
+	if ver == math.MaxUint64 {
+		if entry, ok := c.reusableScanConnPools[addr]; ok {
+			delete(c.reusableScanConnPools, addr)
+			poolsToClose = append(poolsToClose, entry.pool)
 		}
 	}
 	c.Unlock()
 
-	if pool != nil {
+	for _, pool := range poolsToClose {
 		pool.Close()
 	}
 	return nil
