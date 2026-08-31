@@ -129,8 +129,9 @@ type KVSnapshot struct {
 	scanBatchSize   int
 	// scanResponseRetainedSize enables reusable response decoding for sequential
 	// scans and bounds the capacity retained by one scanner.
-	scanResponseRetainedSize int64
-	readTimeout              time.Duration
+	scanResponseRetainedSize  int64
+	reuseScanTransportBuffers bool
+	readTimeout               time.Duration
 
 	// Cache the result of Get and BatchGet.
 	// The invariance is that calling Get or BatchGet multiple times using the same start ts,
@@ -992,6 +993,12 @@ func (s *KVSnapshot) SetScanBatchSize(batchSize int) {
 // response reuse.
 func (s *KVSnapshot) SetScanResponseRetainedSize(maxBytes int64) {
 	s.scanResponseRetainedSize = maxBytes
+}
+
+// SetScanTransportBufferReuse selects a dedicated unary connection with a
+// bounded gRPC transport buffer pool for reusable sequential scans.
+func (s *KVSnapshot) SetScanTransportBufferReuse(enabled bool) {
+	s.reuseScanTransportBuffers = enabled
 }
 
 // SetReplicaRead sets up the replica read type.

@@ -221,6 +221,134 @@ func TestReusableScanUsesDefaultConnPoolAndBypassesBatch(t *testing.T) {
 	require.Same(t, defaultPool, client.connPools[addr])
 }
 
+func TestReusableScanTransportPoolIsIsolated(t *testing.T) {
+	defer config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVClient.MaxBatchSize = 0
+		conf.TiKVClient.GrpcConnectionCount = 2
+	})()
+
+	client := NewRPCClient()
+	defer client.Close()
+	addr := "127.0.0.1:6379"
+
+	defaultPool, err := client.getConnPool(addr, true)
+	require.NoError(t, err)
+	scanPool, release, err := client.acquireReusableScanConnPool(addr)
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	require.NotSame(t, defaultPool, scanPool)
+	require.Len(t, scanPool.conns, 1)
+	require.Contains(t, scanPool.conns[0].Name, "-reusable-scan-v")
+	require.NotEqual(t, defaultPool.conns[0].Name, scanPool.conns[0].Name)
+
+	release()
+	client.RLock()
+	require.Zero(t, client.reusableScanConnPools[addr].active)
+	client.RUnlock()
+
+	client.closeReusableScanConnPool(addr, scanPool)
+	require.Same(t, defaultPool, client.connPools[addr])
+	require.NotContains(t, client.reusableScanConnPools, addr)
+}
+
+func TestCloseAddrVerKeepsReusableScanVersionIndependent(t *testing.T) {
+	defer config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVClient.MaxBatchSize = 0
+		conf.TiKVClient.GrpcConnectionCount = 1
+	})()
+
+	client := NewRPCClient()
+	defer client.Close()
+	addr := "127.0.0.1:6379"
+
+	defaultPool, err := client.getConnPool(addr, true)
+	require.NoError(t, err)
+	scanPool, release, err := client.acquireReusableScanConnPool(addr)
+	require.NoError(t, err)
+	release()
+
+	require.NoError(t, client.CloseAddrVer(addr, defaultPool.ver))
+	require.NotContains(t, client.connPools, addr)
+	require.Same(t, scanPool, client.reusableScanConnPools[addr].pool)
+	require.NoError(t, client.CloseAddr(addr))
+	require.NotContains(t, client.reusableScanConnPools, addr)
+}
+
+func TestReusableScanConnPoolCloseWaitsForActiveLeases(t *testing.T) {
+	client := NewRPCClient()
+	defer client.Close()
+	addr := "127.0.0.1:6379"
+
+	pool, releaseFirst, err := client.acquireReusableScanConnPool(addr)
+	require.NoError(t, err)
+	samePool, releaseSecond, err := client.acquireReusableScanConnPool(addr)
+	require.NoError(t, err)
+	require.Same(t, pool, samePool)
+
+	client.closeReusableScanConnPool(addr, pool)
+	require.NotContains(t, client.reusableScanConnPools, addr)
+	select {
+	case <-pool.done:
+		require.Fail(t, "pool closed with active leases")
+	default:
+	}
+
+	releaseFirst()
+	select {
+	case <-pool.done:
+		require.Fail(t, "pool closed before the final lease was released")
+	default:
+	}
+
+	releaseSecond()
+	select {
+	case <-pool.done:
+	default:
+		require.Fail(t, "pool remained open after all leases were released")
+	}
+}
+
+func TestReusableScanConnPoolEvictionIsBounded(t *testing.T) {
+	now := time.Now()
+	t.Run("idle", func(t *testing.T) {
+		idlePool := &connPool{}
+		activePool := &connPool{}
+		client := &RPCClient{reusableScanConnPools: map[string]*reusableScanConnPoolEntry{
+			"idle": {
+				pool:     idlePool,
+				lastUsed: now.Add(-reusableScanConnPoolIdleTimeout),
+			},
+			"active": {
+				pool:     activePool,
+				active:   1,
+				lastUsed: now.Add(-reusableScanConnPoolIdleTimeout),
+			},
+		}}
+		pools := client.evictReusableScanConnPoolsLocked(now)
+		require.Equal(t, []*connPool{idlePool}, pools)
+		require.NotContains(t, client.reusableScanConnPools, "idle")
+		require.Contains(t, client.reusableScanConnPools, "active")
+	})
+
+	t.Run("capacity", func(t *testing.T) {
+		client := &RPCClient{reusableScanConnPools: make(map[string]*reusableScanConnPoolEntry)}
+		oldestPool := &connPool{}
+		for i := range reusableScanConnPoolMaxEntries {
+			pool := &connPool{}
+			if i == 0 {
+				pool = oldestPool
+			}
+			client.reusableScanConnPools[strconv.Itoa(i)] = &reusableScanConnPoolEntry{
+				pool:     pool,
+				lastUsed: now.Add(time.Duration(i-reusableScanConnPoolMaxEntries) * time.Second),
+			}
+		}
+		pools := client.evictReusableScanConnPoolsLocked(now)
+		require.Equal(t, []*connPool{oldestPool}, pools)
+		require.Len(t, client.reusableScanConnPools, reusableScanConnPoolMaxEntries-1)
+	})
+}
+
 func TestGetConnAfterClose(t *testing.T) {
 	client := NewRPCClient()
 	defer client.Close()

@@ -274,6 +274,7 @@ func (s *Scanner) getData(bo *retry.Backoffer) error {
 		}
 		req.InputRequestSource = s.snapshot.GetRequestSource()
 		req.ReusableScanResponse = s.reusableResp
+		req.ReuseScanTransportBuffers = s.reusableResp != nil && s.snapshot.reuseScanTransportBuffers
 		if s.snapshot.mu.resourceGroupTag == nil && s.snapshot.mu.resourceGroupTagger != nil {
 			s.snapshot.mu.resourceGroupTagger(req)
 		}
