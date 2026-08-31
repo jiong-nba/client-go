@@ -293,6 +293,10 @@ type Request struct {
 	// statement, callers must attach callbacks that share the same
 	// operation-owned limiter to every Request created or rebuilt for it.
 	RequestAttemptLimiter RequestAttemptLimiterFunc
+	// ReusableScanResponse enables caller-owned response buffers for a
+	// sequential scan request. Such requests must bypass batch commands because
+	// the response storage is not safe for concurrent use.
+	ReusableScanResponse *ReusableScanResponse
 	// rev represents the revision of the request, it's increased when `Req.Context` gets patched.
 	rev uint32
 }

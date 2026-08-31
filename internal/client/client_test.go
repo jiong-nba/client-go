@@ -195,6 +195,32 @@ func TestConn(t *testing.T) {
 	assert.Nil(t, conn4)
 }
 
+func TestReusableScanUsesDefaultConnPoolAndBypassesBatch(t *testing.T) {
+	defer config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVClient.MaxBatchSize = 0
+		conf.TiKVClient.GrpcConnectionCount = 2
+	})()
+
+	client := NewRPCClient()
+	defer client.Close()
+	addr := "127.0.0.1:6379"
+
+	defaultReq := tikvrpc.NewRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{})
+	defaultPool, enableBatch, err := client.getConnPoolForRequest(addr, defaultReq)
+	require.NoError(t, err)
+	require.True(t, enableBatch)
+	require.Len(t, defaultPool.conns, 2)
+
+	scanReq := tikvrpc.NewRequest(tikvrpc.CmdScan, &kvrpcpb.ScanRequest{})
+	scanReq.ReusableScanResponse = tikvrpc.NewReusableScanResponse(16 << 20)
+	scanPool, enableBatch, err := client.getConnPoolForRequest(addr, scanReq)
+	require.NoError(t, err)
+	require.False(t, enableBatch)
+	require.Same(t, defaultPool, scanPool)
+	require.Len(t, scanPool.conns, 2)
+	require.Same(t, defaultPool, client.connPools[addr])
+}
+
 func TestGetConnAfterClose(t *testing.T) {
 	client := NewRPCClient()
 	defer client.Close()

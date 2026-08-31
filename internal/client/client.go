@@ -281,6 +281,12 @@ func (c *RPCClient) createConnPool(addr string, enableBatch bool, opts ...func(c
 	return pool, nil
 }
 
+func (c *RPCClient) getConnPoolForRequest(addr string, req *tikvrpc.Request) (*connPool, bool, error) {
+	poolSupportsBatch := req.StoreTp == tikvrpc.TiKV
+	pool, err := c.getConnPool(addr, poolSupportsBatch)
+	return pool, poolSupportsBatch && req.ReusableScanResponse == nil, err
+}
+
 func (c *RPCClient) closeConns() {
 	c.Lock()
 	if !c.isClosed {
@@ -330,8 +336,7 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 
 	// TiDB will not send batch commands to TiFlash, to resolve the conflict with Batch Cop Request.
 	// tiflash/tiflash_mpp/tidb don't use BatchCommand.
-	enableBatch := req.StoreTp == tikvrpc.TiKV
-	connPool, err := c.getConnPool(addr, enableBatch)
+	connPool, enableBatch, err := c.getConnPoolForRequest(addr, req)
 	if err != nil {
 		return nil, err
 	}
@@ -403,6 +408,9 @@ func (c *RPCClient) sendRequest(ctx context.Context, addr string, req *tikvrpc.R
 	// Or else it's a unary call.
 	ctx1, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if req.ReusableScanResponse != nil {
+		return wrapErrConn(tikvrpc.CallReusableScanRPC(ctx1, clientConn, req))
+	}
 	return wrapErrConn(tikvrpc.CallRPC(ctx1, client, req))
 }
 
